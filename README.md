@@ -133,12 +133,42 @@ python sds_flagger.py samples\sample_acetone_sds.pdf --province ON
 python sds_flagger.py samples\sample_acetone_sds.pdf --province all
 ```
 
+### Batch mode: a whole folder at once
+
+Give the tool a folder instead of a file and it analyzes every PDF inside:
+
+```powershell
+python sds_flagger.py samples\batch_test
+```
+
+It shows progress as it goes, then saves everything to a `reports` folder:
+
+- `summary.csv`: one row per chemical, **ranked from highest to lowest
+  risk**. Open it in Excel. Hazard codes marked `*` were inferred.
+- `<file name>.txt` and `<file name>.json`: the full report for each SDS.
+
+Batch mode is built to keep going when something goes wrong:
+
+- **One bad file doesn't stop the batch.** Damaged files, empty files, and
+  PDFs that aren't SDSs are listed as FAILED with the reason, and the rest
+  still run.
+- **Busy API?** It waits and retries automatically, up to 4 times.
+- **Re-running is cheap.** Files that already have a report in `reports` are
+  skipped (no API cost), so after a failure you can just run the same command
+  again. Add `--force` to re-analyze everything, or `--out other_folder` to
+  save somewhere else.
+
+`samples\batch_test` comes with three bad files (`broken.pdf`, `empty.pdf`,
+`not_an_sds.pdf`) for testing that the tool handles them. Add real SDSs
+to the same folder.
+
 **Where to put your own SDS files:** drop them into the `samples` folder and
 run `python sds_flagger.py samples\your_file.pdf`. Real SDSs are free to
 download from supplier websites (for example Sigma-Aldrich, Fisher Scientific,
 or the manufacturer of any chemical you use in a lab).
 
-Each run costs a few cents of API credit for a typical 10 to 15 page SDS.
+Each SDS costs a few cents of API credit (more for image-only PDFs). The tool
+prints the tokens used, which is what the API bills for.
 
 ## Reading the report
 
@@ -203,7 +233,7 @@ is useful, because SDS quality varies a lot between suppliers.
 
 ## Roadmap
 
-- [ ] Batch mode: process a whole folder of SDSs into one spreadsheet
+- [x] Batch mode: process a whole folder of SDSs into one spreadsheet
 - [ ] Compare against a site's PPE inventory and flag gaps
 - [ ] Simple web interface
 
