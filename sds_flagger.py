@@ -25,6 +25,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from typing import Literal
 
 import anthropic
 import pdfplumber
@@ -52,9 +53,26 @@ class HazardClassification(BaseModel):
 class HazardStatement(BaseModel):
     code: str = Field(description="H-code such as 'H225'")
     text: str = Field(description="Full statement text")
+    code_inferred: bool = Field(
+        description="True if the SDS did not print this H-code and it was "
+        "matched from the standard GHS list using the statement text"
+    )
+
+
+# Canadian province/territory codes, plus the main non-provincial sources
+# of exposure limits. Used by the --province option to filter the report.
+PROVINCES = ["AB", "BC", "MB", "NB", "NL", "NS", "NT", "NU", "ON", "PE", "QC", "SK", "YT"]
+Jurisdiction = Literal[
+    "AB", "BC", "MB", "NB", "NL", "NS", "NT", "NU", "ON", "PE", "QC", "SK", "YT",
+    "ACGIH", "OSHA", "NIOSH", "OTHER",
+]
 
 
 class ExposureLimit(BaseModel):
+    jurisdiction: Jurisdiction = Field(
+        description="Two-letter province/territory code for Canadian limits, "
+        "otherwise ACGIH, OSHA, NIOSH, or OTHER"
+    )
     agency: str = Field(description="e.g. 'ACGIH TLV', 'OSHA PEL', 'Alberta OEL'")
     limit_type: str = Field(description="e.g. 'TWA 8h', 'STEL', 'Ceiling'")
     value: str = Field(description="Value with units, e.g. '200 ppm'")
@@ -108,6 +126,11 @@ outside knowledge. If something is not stated, leave the list empty or write \
 'Not stated', and record it under missing_or_unclear.
 - Use the GHS / WHMIS 2015 wording that the SDS uses for classes, categories, \
 and hazard statements.
+- One exception to the first rule: if the SDS prints a hazard statement without \
+its H-code, fill in the standard GHS H-code whose official text matches that \
+statement (for example 'Causes severe skin burns and eye damage' is H314) and set \
+code_inferred to true. Only do this when the match is exact; otherwise write \
+'Not stated' as the code. Set code_inferred to false for codes printed in the SDS.
 - Keep PPE and first aid items short and specific (one action per item).
 - top_concerns should be plain-language warnings a new worker would understand."""
 
@@ -190,7 +213,15 @@ def print_section(title: str, items: list[str]) -> None:
         print(f"  - {item}")
 
 
-def print_report(report: SDSReport) -> None:
+def filter_limits(limits: list[ExposureLimit], province: str) -> list[ExposureLimit]:
+    """Keep only the chosen province's limits plus ACGIH (the reference most
+    provinces base their own limits on). 'ALL' keeps everything."""
+    if province == "ALL":
+        return limits
+    return [e for e in limits if e.jurisdiction in (province, "ACGIH")]
+
+
+def print_report(report: SDSReport, province: str) -> None:
     print("=" * 60)
     print(f"SDS HAZARD REPORT: {report.product_name}")
     print("=" * 60)
@@ -207,13 +238,19 @@ def print_report(report: SDSReport) -> None:
     print_section("PICTOGRAMS", report.pictograms)
     print_section(
         "HAZARD STATEMENTS",
-        [f"{h.code}: {h.text}" for h in report.hazard_statements],
+        [
+            f"{h.code}{' (inferred)' if h.code_inferred else ''}: {h.text}"
+            for h in report.hazard_statements
+        ],
     )
+    if any(h.code_inferred for h in report.hazard_statements):
+        print("  (inferred = this SDS left the code out; matched from the standard GHS list)")
     print_section("REQUIRED PPE", report.required_ppe)
-    print_section(
-        "EXPOSURE LIMITS",
-        [f"{e.agency} {e.limit_type}: {e.value}" for e in report.exposure_limits],
-    )
+    limits = filter_limits(report.exposure_limits, province)
+    title = "EXPOSURE LIMITS"
+    if province != "ALL":
+        title += f" ({province} + ACGIH; use --province all to see every limit)"
+    print_section(title, [f"{e.agency} {e.limit_type}: {e.value}" for e in limits])
     print_section("FIRST AID", report.first_aid)
     print_section("MISSING OR UNCLEAR IN THIS SDS", report.missing_or_unclear)
     print()
@@ -231,6 +268,14 @@ def main() -> int:
     parser.add_argument("pdf", type=Path, help="Path to the SDS PDF file")
     parser.add_argument(
         "--json", type=Path, metavar="FILE", help="Also save the report as JSON"
+    )
+    parser.add_argument(
+        "--province",
+        default="AB",
+        type=str.upper,
+        choices=PROVINCES + ["ALL"],
+        help="Show exposure limits for this province or territory plus ACGIH "
+        "(default: AB). Use 'all' to show every limit in the SDS.",
     )
     args = parser.parse_args()
 
@@ -272,7 +317,7 @@ def main() -> int:
         print(f"Error: {error}", file=sys.stderr)
         return 1
 
-    print_report(report)
+    print_report(report, args.province)
 
     if args.json:
         args.json.write_text(json.dumps(report.model_dump(), indent=2))
