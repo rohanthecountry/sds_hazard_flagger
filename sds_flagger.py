@@ -1,0 +1,253 @@
+"""
+SDS Hazard Flagger
+==================
+
+Reads a Safety Data Sheet (SDS) PDF and uses Claude to pull out the
+information a worker needs before handling the chemical:
+
+  * GHS / WHMIS hazard classifications and signal word
+  * Hazard statements (H-codes)
+  * Required personal protective equipment (PPE)
+  * Occupational exposure limits
+  * First aid highlights
+
+Usage:
+    python sds_flagger.py path/to/sds.pdf
+    python sds_flagger.py path/to/sds.pdf --json report.json
+
+The Claude API key is read from the ANTHROPIC_API_KEY environment variable,
+which can be stored in a local .env file (never commit that file).
+"""
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+import anthropic
+import pdfplumber
+from dotenv import load_dotenv
+from pydantic import BaseModel, Field
+
+# Model used for the analysis. Override it without editing code by setting
+# SDS_MODEL in your .env file (for example SDS_MODEL=claude-sonnet-5-5).
+DEFAULT_MODEL = "claude-opus-5-5"
+
+
+# ---------------------------------------------------------------------------
+# 1. The shape of the answer we want back from Claude
+# ---------------------------------------------------------------------------
+# Pydantic models describe the exact JSON structure we expect. The Anthropic
+# SDK sends this schema to Claude and checks the reply against it, so we
+# always get clean, predictable data instead of free-form text.
+
+
+class HazardClassification(BaseModel):
+    hazard_class: str = Field(description="e.g. 'Flammable liquids'")
+    category: str = Field(description="e.g. 'Category 2'")
+
+
+class HazardStatement(BaseModel):
+    code: str = Field(description="H-code such as 'H225'")
+    text: str = Field(description="Full statement text")
+
+
+class ExposureLimit(BaseModel):
+    agency: str = Field(description="e.g. 'ACGIH TLV', 'OSHA PEL', 'Alberta OEL'")
+    limit_type: str = Field(description="e.g. 'TWA 8h', 'STEL', 'Ceiling'")
+    value: str = Field(description="Value with units, e.g. '200 ppm'")
+
+
+class SDSReport(BaseModel):
+    product_name: str
+    manufacturer: str
+    cas_numbers: list[str]
+    signal_word: str = Field(description="'Danger', 'Warning', or 'None'")
+    ghs_classifications: list[HazardClassification]
+    pictograms: list[str] = Field(description="e.g. 'Flame', 'Skull and crossbones'")
+    hazard_statements: list[HazardStatement]
+    required_ppe: list[str] = Field(description="Specific PPE, e.g. 'Nitrile gloves'")
+    exposure_limits: list[ExposureLimit]
+    first_aid: list[str] = Field(description="Short first aid actions by exposure route")
+    top_concerns: list[str] = Field(
+        description="The 3 to 5 most important things a worker must know"
+    )
+    risk_level: str = Field(description="'High', 'Medium', or 'Low' overall")
+    missing_or_unclear: list[str] = Field(
+        description="Sections that were missing, blank, or unclear in the SDS"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 2. Read the text out of the PDF
+# ---------------------------------------------------------------------------
+
+
+def extract_pdf_text(pdf_path: Path) -> str:
+    """Return all the text in the PDF, with a page marker before each page."""
+    pages = []
+    with pdfplumber.open(pdf_path) as pdf:
+        for number, page in enumerate(pdf.pages, start=1):
+            text = page.extract_text() or ""
+            pages.append(f"--- Page {number} ---\n{text}")
+    return "\n\n".join(pages)
+
+
+# ---------------------------------------------------------------------------
+# 3. Ask Claude to analyze the text
+# ---------------------------------------------------------------------------
+
+SYSTEM_PROMPT = """You are an occupational health and safety specialist who reads \
+Safety Data Sheets (SDS) for chemical plant workers in Canada.
+
+Extract the hazard information from the SDS text you are given. Follow these rules:
+- Use only information that appears in the SDS. Do not guess or add facts from \
+outside knowledge. If something is not stated, leave the list empty or write \
+'Not stated', and record it under missing_or_unclear.
+- Use the GHS / WHMIS 2015 wording that the SDS uses for classes, categories, \
+and hazard statements.
+- Keep PPE and first aid items short and specific (one action per item).
+- top_concerns should be plain-language warnings a new worker would understand."""
+
+
+def analyze_sds(sds_text: str, model: str) -> SDSReport:
+    """Send the SDS text to Claude and return a validated SDSReport."""
+    # The client reads ANTHROPIC_API_KEY from the environment automatically.
+    client = anthropic.Anthropic()
+
+    response = client.messages.parse(
+        model=model,
+        max_tokens=16000,
+        system=SYSTEM_PROMPT,
+        messages=[
+            {
+                "role": "user",
+                "content": f"Here is the SDS text:\n\n<sds>\n{sds_text}\n</sds>",
+            }
+        ],
+        output_format=SDSReport,
+    )
+
+    # Claude can occasionally decline a request; report that clearly.
+    if response.stop_reason == "refusal":
+        raise RuntimeError("Claude declined to analyze this document.")
+    if response.stop_reason == "max_tokens":
+        raise RuntimeError("The answer was cut off. Try a shorter SDS.")
+
+    return response.parsed_output
+
+
+# ---------------------------------------------------------------------------
+# 4. Print a readable report in the terminal
+# ---------------------------------------------------------------------------
+
+
+def print_section(title: str, items: list[str]) -> None:
+    print(f"\n{title}")
+    print("-" * len(title))
+    if not items:
+        print("  (none found)")
+    for item in items:
+        print(f"  - {item}")
+
+
+def print_report(report: SDSReport) -> None:
+    print("=" * 60)
+    print(f"SDS HAZARD REPORT: {report.product_name}")
+    print("=" * 60)
+    print(f"Manufacturer : {report.manufacturer}")
+    print(f"CAS numbers  : {', '.join(report.cas_numbers) or 'Not stated'}")
+    print(f"Signal word  : {report.signal_word}")
+    print(f"Risk level   : {report.risk_level}")
+
+    print_section("TOP CONCERNS", report.top_concerns)
+    print_section(
+        "GHS / WHMIS CLASSIFICATIONS",
+        [f"{c.hazard_class}, {c.category}" for c in report.ghs_classifications],
+    )
+    print_section("PICTOGRAMS", report.pictograms)
+    print_section(
+        "HAZARD STATEMENTS",
+        [f"{h.code}: {h.text}" for h in report.hazard_statements],
+    )
+    print_section("REQUIRED PPE", report.required_ppe)
+    print_section(
+        "EXPOSURE LIMITS",
+        [f"{e.agency} {e.limit_type}: {e.value}" for e in report.exposure_limits],
+    )
+    print_section("FIRST AID", report.first_aid)
+    print_section("MISSING OR UNCLEAR IN THIS SDS", report.missing_or_unclear)
+    print()
+
+
+# ---------------------------------------------------------------------------
+# 5. Command-line entry point
+# ---------------------------------------------------------------------------
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Flag hazards, PPE, and WHMIS/GHS info from an SDS PDF."
+    )
+    parser.add_argument("pdf", type=Path, help="Path to the SDS PDF file")
+    parser.add_argument(
+        "--json", type=Path, metavar="FILE", help="Also save the report as JSON"
+    )
+    args = parser.parse_args()
+
+    load_dotenv()  # Loads ANTHROPIC_API_KEY (and optional SDS_MODEL) from .env
+
+    if not os.getenv("ANTHROPIC_API_KEY"):
+        print(
+            "Error: ANTHROPIC_API_KEY is not set. Add it to a .env file "
+            "(see README, step 5).",
+            file=sys.stderr,
+        )
+        return 1
+
+    if not args.pdf.is_file():
+        print(f"Error: file not found: {args.pdf}", file=sys.stderr)
+        return 1
+
+    print(f"Reading {args.pdf.name} ...")
+    sds_text = extract_pdf_text(args.pdf)
+    if len(sds_text.strip()) < 200:
+        print(
+            "Error: almost no text found. The PDF may be a scanned image, "
+            "which this version can't read yet.",
+            file=sys.stderr,
+        )
+        return 1
+
+    model = os.getenv("SDS_MODEL", DEFAULT_MODEL)
+    print(f"Analyzing with {model} (this can take up to a minute) ...")
+    try:
+        report = analyze_sds(sds_text, model)
+    except anthropic.AuthenticationError:
+        print(
+            "Error: the API key was rejected. Check ANTHROPIC_API_KEY in your .env file.",
+            file=sys.stderr,
+        )
+        return 1
+    except anthropic.APIConnectionError:
+        print("Error: could not reach the Claude API. Check your internet.", file=sys.stderr)
+        return 1
+    except anthropic.APIStatusError as error:
+        print(f"Error from the Claude API ({error.status_code}): {error.message}", file=sys.stderr)
+        return 1
+    except RuntimeError as error:
+        print(f"Error: {error}", file=sys.stderr)
+        return 1
+
+    print_report(report)
+
+    if args.json:
+        args.json.write_text(json.dumps(report.model_dump(), indent=2))
+        print(f"Saved JSON report to {args.json}")
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
