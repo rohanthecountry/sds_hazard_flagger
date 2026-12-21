@@ -12,8 +12,9 @@ information a worker needs before handling the chemical:
   * First aid highlights
 
 Usage:
-    python sds_flagger.py path/to/sds.pdf
-    python sds_flagger.py path/to/sds.pdf --json report.json
+    python sds_flagger.py path/to/sds.pdf                 (one file)
+    python sds_flagger.py path/to/sds.pdf --json out.json
+    python sds_flagger.py path/to/folder                  (batch: every PDF)
 
 The Claude API key is read from the ANTHROPIC_API_KEY environment variable,
 which can be stored in a local .env file (never commit that file).
@@ -21,9 +22,11 @@ which can be stored in a local .env file (never commit that file).
 
 import argparse
 import base64
+import csv
 import json
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Literal
 
@@ -79,6 +82,9 @@ class ExposureLimit(BaseModel):
 
 
 class SDSReport(BaseModel):
+    is_sds: bool = Field(
+        description="False if the document is not a Safety Data Sheet at all"
+    )
     product_name: str
     manufacturer: str
     cas_numbers: list[str]
@@ -132,7 +138,11 @@ statement (for example 'Causes severe skin burns and eye damage' is H314) and se
 code_inferred to true. Only do this when the match is exact; otherwise write \
 'Not stated' as the code. Set code_inferred to false for codes printed in the SDS.
 - Keep PPE and first aid items short and specific (one action per item).
-- top_concerns should be plain-language warnings a new worker would understand."""
+- top_concerns should be plain-language warnings a new worker would understand.
+- Always write the report in English, even if the SDS is in French or another \
+language.
+- If the document is not a Safety Data Sheet, set is_sds to false, write \
+'Not an SDS' as the product name, and leave every list empty."""
 
 
 # If a PDF has less readable text than this, we treat it as a scanned image.
@@ -172,21 +182,33 @@ def build_message_content(pdf_path: Path) -> tuple[list[dict], str]:
     return content, "PDF sent as page images (no text layer found)"
 
 
-def analyze_sds(content: list[dict], model: str) -> SDSReport:
-    """Send the SDS to Claude and return a validated SDSReport."""
-    # The client reads ANTHROPIC_API_KEY from the environment automatically.
-    client = anthropic.Anthropic()
+# The API accepts requests up to 32 MB; base64 makes a PDF about 1/3 bigger.
+MAX_PDF_BYTES = 22 * 1024 * 1024
 
+
+def make_client() -> anthropic.Anthropic:
+    """Create the Claude API client.
+
+    It reads ANTHROPIC_API_KEY from the environment. max_retries tells the SDK
+    to automatically wait and retry when the API is busy (rate limits,
+    temporary server errors, dropped connections) before giving up.
+    """
+    return anthropic.Anthropic(max_retries=4)
+
+
+def analyze_sds(
+    client: anthropic.Anthropic, content: list[dict], model: str
+) -> tuple[SDSReport, int, int]:
+    """Send the SDS to Claude.
+
+    Returns the validated report plus the input and output token counts,
+    which is what the API bills for.
+    """
     response = client.messages.parse(
         model=model,
         max_tokens=16000,
         system=SYSTEM_PROMPT,
-        messages=[
-            {
-                "role": "user",
-                "content": content,
-            }
-        ],
+        messages=[{"role": "user", "content": content}],
         output_format=SDSReport,
     )
 
@@ -194,23 +216,46 @@ def analyze_sds(content: list[dict], model: str) -> SDSReport:
     if response.stop_reason == "refusal":
         raise RuntimeError("Claude declined to analyze this document.")
     if response.stop_reason == "max_tokens":
-        raise RuntimeError("The answer was cut off. Try a shorter SDS.")
+        raise RuntimeError("The answer was cut off before it finished.")
+    if response.parsed_output is None:
+        raise RuntimeError("Claude's answer did not match the report format.")
 
-    return response.parsed_output
+    usage = response.usage
+    return response.parsed_output, usage.input_tokens, usage.output_tokens
+
+
+def process_pdf(
+    client: anthropic.Anthropic, pdf_path: Path, model: str
+) -> tuple[SDSReport, str, int, int]:
+    """Read one PDF and analyze it. Returns (report, method, tokens in, tokens out)."""
+    size = pdf_path.stat().st_size
+    if size == 0:
+        raise RuntimeError("The file is empty (0 bytes).")
+    if size > MAX_PDF_BYTES:
+        raise RuntimeError("PDF is larger than 22 MB, too big to send to the API.")
+    try:
+        content, method = build_message_content(pdf_path)
+    except Exception as error:  # pdfplumber raises many kinds of errors
+        raise RuntimeError(
+            "Could not open the PDF. The file may be damaged or not a real PDF."
+        ) from error
+    report, tokens_in, tokens_out = analyze_sds(client, content, model)
+    if not report.is_sds:
+        raise RuntimeError("This PDF doesn't look like a Safety Data Sheet.")
+    return report, method, tokens_in, tokens_out
 
 
 # ---------------------------------------------------------------------------
-# 4. Print a readable report in the terminal
+# 4. Format a readable report
 # ---------------------------------------------------------------------------
 
 
-def print_section(title: str, items: list[str]) -> None:
-    print(f"\n{title}")
-    print("-" * len(title))
+def format_section(title: str, items: list[str]) -> list[str]:
+    lines = ["", title, "-" * len(title)]
     if not items:
-        print("  (none found)")
-    for item in items:
-        print(f"  - {item}")
+        lines.append("  (none found)")
+    lines.extend(f"  - {item}" for item in items)
+    return lines
 
 
 def filter_limits(limits: list[ExposureLimit], province: str) -> list[ExposureLimit]:
@@ -221,22 +266,24 @@ def filter_limits(limits: list[ExposureLimit], province: str) -> list[ExposureLi
     return [e for e in limits if e.jurisdiction in (province, "ACGIH")]
 
 
-def print_report(report: SDSReport, province: str) -> None:
-    print("=" * 60)
-    print(f"SDS HAZARD REPORT: {report.product_name}")
-    print("=" * 60)
-    print(f"Manufacturer : {report.manufacturer}")
-    print(f"CAS numbers  : {', '.join(report.cas_numbers) or 'Not stated'}")
-    print(f"Signal word  : {report.signal_word}")
-    print(f"Risk level   : {report.risk_level}")
-
-    print_section("TOP CONCERNS", report.top_concerns)
-    print_section(
+def format_report(report: SDSReport, province: str) -> str:
+    """Build the full text report, used for the terminal and for .txt files."""
+    lines = [
+        "=" * 60,
+        f"SDS HAZARD REPORT: {report.product_name}",
+        "=" * 60,
+        f"Manufacturer : {report.manufacturer}",
+        f"CAS numbers  : {', '.join(report.cas_numbers) or 'Not stated'}",
+        f"Signal word  : {report.signal_word}",
+        f"Risk level   : {report.risk_level}",
+    ]
+    lines += format_section("TOP CONCERNS", report.top_concerns)
+    lines += format_section(
         "GHS / WHMIS CLASSIFICATIONS",
         [f"{c.hazard_class}, {c.category}" for c in report.ghs_classifications],
     )
-    print_section("PICTOGRAMS", report.pictograms)
-    print_section(
+    lines += format_section("PICTOGRAMS", report.pictograms)
+    lines += format_section(
         "HAZARD STATEMENTS",
         [
             f"{h.code}{' (inferred)' if h.code_inferred else ''}: {h.text}"
@@ -244,30 +291,227 @@ def print_report(report: SDSReport, province: str) -> None:
         ],
     )
     if any(h.code_inferred for h in report.hazard_statements):
-        print("  (inferred = this SDS left the code out; matched from the standard GHS list)")
-    print_section("REQUIRED PPE", report.required_ppe)
-    limits = filter_limits(report.exposure_limits, province)
+        lines.append("  (inferred = this SDS left the code out; matched from the standard GHS list)")
+    lines += format_section("REQUIRED PPE", report.required_ppe)
     title = "EXPOSURE LIMITS"
     if province != "ALL":
         title += f" ({province} + ACGIH; use --province all to see every limit)"
-    print_section(title, [f"{e.agency} {e.limit_type}: {e.value}" for e in limits])
-    print_section("FIRST AID", report.first_aid)
-    print_section("MISSING OR UNCLEAR IN THIS SDS", report.missing_or_unclear)
-    print()
+    lines += format_section(
+        title,
+        [f"{e.agency} {e.limit_type}: {e.value}" for e in filter_limits(report.exposure_limits, province)],
+    )
+    lines += format_section("FIRST AID", report.first_aid)
+    lines += format_section("MISSING OR UNCLEAR IN THIS SDS", report.missing_or_unclear)
+    lines.append("")
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
-# 5. Command-line entry point
+# 5. Batch mode: a whole folder of SDSs -> per-file reports + summary.csv
+# ---------------------------------------------------------------------------
+
+RISK_ORDER = {"high": 0, "medium": 1, "low": 2}
+
+
+def count_category_1(report: SDSReport) -> int:
+    """How many hazards are in the most severe category (1, 1A, 1B, ...)."""
+    return sum(
+        1 for c in report.ghs_classifications
+        if c.category.replace(" ", "").lower().startswith("category1")
+    )
+
+
+def risk_sort_key(report: SDSReport) -> tuple:
+    """Sort order for the summary: High before Medium before Low, then
+    'Danger' before 'Warning', then more severe (Category 1) hazards first,
+    then more hazard statements first."""
+    return (
+        RISK_ORDER.get(report.risk_level.strip().lower(), 3),
+        0 if report.signal_word.strip().lower() == "danger" else 1,
+        -count_category_1(report),
+        -len(report.hazard_statements),
+    )
+
+
+def load_cached_report(json_path: Path, pdf_path: Path) -> SDSReport | None:
+    """Reuse an earlier report if it is newer than the PDF, so re-running a
+    batch doesn't pay to analyze the same file twice."""
+    if not json_path.is_file() or json_path.stat().st_mtime < pdf_path.stat().st_mtime:
+        return None
+    try:
+        return SDSReport.model_validate_json(json_path.read_text(encoding="utf-8"))
+    except ValueError:
+        return None  # Old or damaged file: just analyze the PDF again.
+
+
+def write_summary_csv(path: Path, results: list[dict], province: str) -> None:
+    """Write one row per SDS, ranked from highest to lowest risk.
+
+    utf-8-sig encoding lets Excel show special characters (like mg/m³) correctly.
+    """
+    ok = sorted((r for r in results if r["report"]), key=lambda r: risk_sort_key(r["report"]))
+    failed = [r for r in results if not r["report"]]
+
+    columns = [
+        "Rank", "File", "Product", "CAS numbers", "Signal word", "Risk level",
+        "Category 1 hazards", "Hazard codes", "Pictograms", "Required PPE",
+        f"Exposure limits ({province}{' + ACGIH' if province != 'ALL' else ''})",
+        "Top concern", "Status",
+    ]
+    with path.open("w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.writer(f)
+        writer.writerow(columns)
+        for rank, r in enumerate(ok, start=1):
+            rep: SDSReport = r["report"]
+            writer.writerow([
+                rank,
+                r["file"],
+                rep.product_name,
+                "; ".join(rep.cas_numbers),
+                rep.signal_word,
+                rep.risk_level,
+                count_category_1(rep),
+                "; ".join(
+                    f"{h.code}{'*' if h.code_inferred else ''}" for h in rep.hazard_statements
+                ),
+                "; ".join(rep.pictograms),
+                "; ".join(rep.required_ppe),
+                "; ".join(
+                    f"{e.agency} {e.limit_type} {e.value}"
+                    for e in filter_limits(rep.exposure_limits, province)
+                ),
+                rep.top_concerns[0] if rep.top_concerns else "",
+                r["status"],
+            ])
+        for r in failed:
+            writer.writerow(["", r["file"], "", "", "", "", "", "", "", "", "", "", r["status"]])
+
+
+def run_batch(folder: Path, out_dir: Path, province: str, model: str, force: bool) -> int:
+    pdfs = sorted(p for p in folder.iterdir() if p.suffix.lower() == ".pdf")
+    if not pdfs:
+        print(f"No PDF files found in {folder}", file=sys.stderr)
+        return 1
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    client = make_client()
+    print(f"Found {len(pdfs)} PDF(s) in {folder}. Using {model}.")
+    print(f"Reports will be saved in {out_dir}{os.sep}\n")
+
+    results = []
+    total_in = total_out = 0
+    for number, pdf in enumerate(pdfs, start=1):
+        prefix = f"[{number}/{len(pdfs)}] {pdf.name}"
+        json_path = out_dir / f"{pdf.stem}.json"
+
+        cached = None if force else load_cached_report(json_path, pdf)
+        if cached:
+            print(f"{prefix}: already done, reusing saved report (no API cost)")
+            results.append({"file": pdf.name, "report": cached, "status": "OK (saved report)"})
+            continue
+
+        print(f"{prefix}: analyzing ...", end=" ", flush=True)
+        start = time.time()
+        try:
+            report, method, tokens_in, tokens_out = process_pdf(client, pdf, model)
+        except anthropic.AuthenticationError:
+            print("\nError: the API key was rejected. Check ANTHROPIC_API_KEY in .env.", file=sys.stderr)
+            return 1  # Every other file would fail the same way, so stop here.
+        except (anthropic.APIError, RuntimeError) as error:
+            message = getattr(error, "message", None) or str(error)
+            print(f"FAILED: {message}")
+            results.append({"file": pdf.name, "report": None, "status": f"FAILED: {message}"})
+            continue
+
+        total_in += tokens_in
+        total_out += tokens_out
+        json_path.write_text(json.dumps(report.model_dump(), indent=2), encoding="utf-8")
+        (out_dir / f"{pdf.stem}.txt").write_text(format_report(report, province), encoding="utf-8")
+        note = " (read as page images)" if "images" in method else ""
+        print(
+            f"done in {time.time() - start:.0f}s, risk {report.risk_level}{note}, "
+            f"{tokens_in:,} tokens in / {tokens_out:,} out"
+        )
+        results.append({"file": pdf.name, "report": report, "status": "OK"})
+
+    summary_path = out_dir / "summary.csv"
+    try:
+        write_summary_csv(summary_path, results, province)
+    except PermissionError:
+        print(f"\nError: can't write {summary_path}. Close it in Excel and run again.", file=sys.stderr)
+        return 1
+
+    # Short ranked table in the terminal.
+    ranked = sorted((r for r in results if r["report"]), key=lambda r: risk_sort_key(r["report"]))
+    failed = [r for r in results if not r["report"]]
+    print("\nRANKED BY RISK")
+    print("--------------")
+    for rank, r in enumerate(ranked, start=1):
+        rep = r["report"]
+        print(f"  {rank}. {rep.product_name}  [{rep.risk_level}, {rep.signal_word}]  ({r['file']})")
+    for r in failed:
+        print(f"  -  {r['file']}: {r['status']}")
+
+    print(f"\n{len(ranked)} succeeded, {len(failed)} failed.")
+    if total_in:
+        print(f"Tokens used this run: {total_in:,} in / {total_out:,} out.")
+    print(f"Summary spreadsheet: {summary_path}")
+    return 0 if not failed else 2
+
+
+# ---------------------------------------------------------------------------
+# 6. Single-file mode
+# ---------------------------------------------------------------------------
+
+
+def run_single(pdf: Path, json_out: Path | None, province: str, model: str) -> int:
+    print(f"Reading {pdf.name} and analyzing with {model} (this can take up to a minute) ...")
+    try:
+        report, method, tokens_in, tokens_out = process_pdf(make_client(), pdf, model)
+    except anthropic.AuthenticationError:
+        print("Error: the API key was rejected. Check ANTHROPIC_API_KEY in .env.", file=sys.stderr)
+        return 1
+    except anthropic.APIConnectionError:
+        print("Error: could not reach the Claude API. Check your internet.", file=sys.stderr)
+        return 1
+    except anthropic.APIStatusError as error:
+        print(f"Error from the Claude API ({error.status_code}): {error.message}", file=sys.stderr)
+        return 1
+    except RuntimeError as error:
+        print(f"Error: {error}", file=sys.stderr)
+        return 1
+
+    print(f"Input: {method}. Tokens: {tokens_in:,} in / {tokens_out:,} out.\n")
+    print(format_report(report, province))
+    if json_out:
+        json_out.write_text(json.dumps(report.model_dump(), indent=2), encoding="utf-8")
+        print(f"Saved JSON report to {json_out}")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# 7. Command-line entry point
 # ---------------------------------------------------------------------------
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Flag hazards, PPE, and WHMIS/GHS info from an SDS PDF."
+        description="Flag hazards, PPE, and WHMIS/GHS info from SDS PDFs."
     )
-    parser.add_argument("pdf", type=Path, help="Path to the SDS PDF file")
     parser.add_argument(
-        "--json", type=Path, metavar="FILE", help="Also save the report as JSON"
+        "path", type=Path, help="An SDS PDF file, or a folder of them (batch mode)"
+    )
+    parser.add_argument(
+        "--json", type=Path, metavar="FILE",
+        help="Single-file mode: also save the report as JSON",
+    )
+    parser.add_argument(
+        "--out", type=Path, default=Path("reports"), metavar="FOLDER",
+        help="Batch mode: where to save reports and summary.csv (default: reports)",
+    )
+    parser.add_argument(
+        "--force", action="store_true",
+        help="Batch mode: re-analyze files that already have a saved report",
     )
     parser.add_argument(
         "--province",
@@ -289,41 +533,14 @@ def main() -> int:
         )
         return 1
 
-    if not args.pdf.is_file():
-        print(f"Error: file not found: {args.pdf}", file=sys.stderr)
-        return 1
-
-    print(f"Reading {args.pdf.name} ...")
-    content, method = build_message_content(args.pdf)
-    print(f"Input: {method}")
-
     model = os.getenv("SDS_MODEL", DEFAULT_MODEL)
-    print(f"Analyzing with {model} (this can take up to a minute) ...")
-    try:
-        report = analyze_sds(content, model)
-    except anthropic.AuthenticationError:
-        print(
-            "Error: the API key was rejected. Check ANTHROPIC_API_KEY in your .env file.",
-            file=sys.stderr,
-        )
-        return 1
-    except anthropic.APIConnectionError:
-        print("Error: could not reach the Claude API. Check your internet.", file=sys.stderr)
-        return 1
-    except anthropic.APIStatusError as error:
-        print(f"Error from the Claude API ({error.status_code}): {error.message}", file=sys.stderr)
-        return 1
-    except RuntimeError as error:
-        print(f"Error: {error}", file=sys.stderr)
-        return 1
+    if args.path.is_dir():
+        return run_batch(args.path, args.out, args.province, model, args.force)
+    if args.path.is_file():
+        return run_single(args.path, args.json, args.province, model)
 
-    print_report(report, args.province)
-
-    if args.json:
-        args.json.write_text(json.dumps(report.model_dump(), indent=2))
-        print(f"Saved JSON report to {args.json}")
-
-    return 0
+    print(f"Error: not found: {args.path}", file=sys.stderr)
+    return 1
 
 
 if __name__ == "__main__":
