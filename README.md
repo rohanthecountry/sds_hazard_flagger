@@ -125,12 +125,74 @@ python sds_flagger.py samples\sample_acetone_sds.pdf
 python sds_flagger.py "C:\path\to\your\sds.pdf" --json report.json
 ```
 
+Exposure limits are shown for Alberta plus ACGIH by default. To pick another
+province or territory, or to see every limit in the SDS:
+
+```powershell
+python sds_flagger.py samples\sample_acetone_sds.pdf --province ON
+python sds_flagger.py samples\sample_acetone_sds.pdf --province all
+```
+
 **Where to put your own SDS files:** drop them into the `samples` folder and
 run `python sds_flagger.py samples\your_file.pdf`. Real SDSs are free to
 download from supplier websites (for example Sigma-Aldrich, Fisher Scientific,
 or the manufacturer of any chemical you use in a lab).
 
 Each run costs a few cents of API credit for a typical 10 to 15 page SDS.
+
+## Reading the report
+
+A plain-language guide to each part of the report.
+
+**Signal word.** A one-word alarm level printed on the label. **Danger** is
+used for the more severe hazards, **Warning** for the less severe ones.
+
+**Risk level.** The tool's own overall rating (High, Medium, or Low), based on
+the hazards found. It is a summary to help you prioritize. It is not an
+official classification.
+
+**GHS / WHMIS classifications.** GHS (Globally Harmonized System) is the UN
+system for classifying chemical hazards. WHMIS 2015 is Canada's version of it,
+required in every Canadian workplace. Each hazard has a **class** (the type of
+hazard, like "Flammable liquids") and a **category** (how severe it is).
+**Category 1 is the most severe**, and higher numbers are less severe. Letters
+like 1A and 1B split a category further, with 1A the most severe.
+
+**Pictograms.** The red-diamond symbols on the label. For example, Flame means
+it can catch fire, Corrosion means it burns skin or eats metal, and Exclamation
+mark means it is an irritant or has milder health effects.
+
+**Hazard statements (H-codes).** Standard sentences that describe each hazard,
+with a code number. H2xx codes are physical hazards like fire or explosion,
+H3xx are health hazards, and H4xx are environmental hazards. For example,
+H225 is "Highly flammable liquid and vapour" and H314 is "Causes severe skin
+burns and eye damage". Some SDSs print only the sentence. When that happens,
+the tool fills in the matching standard code and marks it **(inferred)**.
+
+**Required PPE.** Personal protective equipment, the gear you wear: goggles,
+gloves, lab coat, respirator. Glove material matters, because a nitrile glove
+that is fine for one chemical can let another one soak through.
+
+**Exposure limits.** The highest concentration in the air that a worker can
+safely breathe. Each one has a type:
+
+- **TWA (time-weighted average):** the average over an 8-hour shift.
+- **STEL (short-term exposure limit):** the average over any 15 minutes.
+- **Ceiling:** a level that must never be exceeded, even for a moment.
+
+Limits are given in ppm (parts per million, for vapours) or mg/m³ (milligrams
+per cubic metre of air, for mists and dusts). **ACGIH** is a US scientific body
+whose limits (called TLVs) most provinces adopt or build on. In Canada, the
+limit that is legally binding is your own province's, which is why the report
+shows your province plus ACGIH. OSHA and NIOSH are US agencies.
+
+**First aid.** What to do right away after contact, broken down by how the
+chemical got in: eyes, skin, inhalation (breathing it in), or ingestion
+(swallowing it).
+
+**Missing or unclear.** Gaps or contradictions the tool found in the SDS
+itself, such as blank sections or two sections that disagree. Catching these
+is useful, because SDS quality varies a lot between suppliers.
 
 ## Limitations
 
