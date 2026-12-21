@@ -37,8 +37,10 @@ REQUIRED PPE
 
 ## How it works
 
-1. **Read the PDF.** `pdfplumber` pulls the text out of every page.
-2. **Ask Claude.** The text is sent to Claude with instructions to act as an
+1. **Read the PDF.** `pdfplumber` pulls the text out of every page. If the PDF
+   has no text layer (a scanned sheet, or a file saved with "Microsoft Print to
+   PDF"), the PDF itself is sent instead and Claude reads the page images.
+2. **Ask Claude.** The SDS is sent to Claude with instructions to act as an
    occupational health and safety specialist and to use only what the SDS says.
 3. **Get structured data back.** The answer must match a fixed schema
    (defined with Pydantic in `sds_flagger.py`), so every report has the same
@@ -132,7 +134,8 @@ Each run costs a few cents of API credit for a typical 10 to 15 page SDS.
 
 ## Limitations
 
-- Scanned (image-only) PDFs have no text layer and are not supported yet.
+- Image-only PDFs work, but cost more per run than text PDFs. When you can,
+  use the SDS exactly as downloaded from the supplier instead of re-printing it.
 - The output is an aid for reading an SDS faster, not a replacement for it.
   Always confirm critical information against the original SDS.
 
@@ -140,7 +143,6 @@ Each run costs a few cents of API credit for a typical 10 to 15 page SDS.
 
 - [ ] Batch mode: process a whole folder of SDSs into one spreadsheet
 - [ ] Compare against a site's PPE inventory and flag gaps
-- [ ] OCR support for scanned SDSs
 - [ ] Simple web interface
 
 ## License
