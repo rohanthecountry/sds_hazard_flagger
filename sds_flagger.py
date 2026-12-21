@@ -20,6 +20,7 @@ which can be stored in a local .env file (never commit that file).
 """
 
 import argparse
+import base64
 import json
 import os
 import sys
@@ -111,8 +112,45 @@ and hazard statements.
 - top_concerns should be plain-language warnings a new worker would understand."""
 
 
-def analyze_sds(sds_text: str, model: str) -> SDSReport:
-    """Send the SDS text to Claude and return a validated SDSReport."""
+# If a PDF has less readable text than this, we treat it as a scanned image.
+MIN_TEXT_CHARS = 200
+
+
+def build_message_content(pdf_path: Path) -> tuple[list[dict], str]:
+    """Decide how to send the SDS to Claude.
+
+    Most SDS PDFs contain real text, so we send just the text (cheaper and
+    faster). Some PDFs are only pictures of pages, for example scanned
+    sheets or files made with "Microsoft Print to PDF". For those we send
+    the PDF file itself, and Claude reads the page images directly.
+
+    Returns the message content and a short note describing the method used.
+    """
+    sds_text = extract_pdf_text(pdf_path)
+    real_text = sds_text.replace("--- Page", "")
+    if len(real_text.strip()) >= MIN_TEXT_CHARS:
+        content = [
+            {"type": "text", "text": f"Here is the SDS text:\n\n<sds>\n{sds_text}\n</sds>"}
+        ]
+        return content, "text extracted from the PDF"
+
+    pdf_data = base64.standard_b64encode(pdf_path.read_bytes()).decode("utf-8")
+    content = [
+        {
+            "type": "document",
+            "source": {
+                "type": "base64",
+                "media_type": "application/pdf",
+                "data": pdf_data,
+            },
+        },
+        {"type": "text", "text": "Here is the SDS as a PDF document."},
+    ]
+    return content, "PDF sent as page images (no text layer found)"
+
+
+def analyze_sds(content: list[dict], model: str) -> SDSReport:
+    """Send the SDS to Claude and return a validated SDSReport."""
     # The client reads ANTHROPIC_API_KEY from the environment automatically.
     client = anthropic.Anthropic()
 
@@ -123,7 +161,7 @@ def analyze_sds(sds_text: str, model: str) -> SDSReport:
         messages=[
             {
                 "role": "user",
-                "content": f"Here is the SDS text:\n\n<sds>\n{sds_text}\n</sds>",
+                "content": content,
             }
         ],
         output_format=SDSReport,
@@ -211,19 +249,13 @@ def main() -> int:
         return 1
 
     print(f"Reading {args.pdf.name} ...")
-    sds_text = extract_pdf_text(args.pdf)
-    if len(sds_text.strip()) < 200:
-        print(
-            "Error: almost no text found. The PDF may be a scanned image, "
-            "which this version can't read yet.",
-            file=sys.stderr,
-        )
-        return 1
+    content, method = build_message_content(args.pdf)
+    print(f"Input: {method}")
 
     model = os.getenv("SDS_MODEL", DEFAULT_MODEL)
     print(f"Analyzing with {model} (this can take up to a minute) ...")
     try:
-        report = analyze_sds(sds_text, model)
+        report = analyze_sds(content, model)
     except anthropic.AuthenticationError:
         print(
             "Error: the API key was rejected. Check ANTHROPIC_API_KEY in your .env file.",
