@@ -22,7 +22,7 @@ which can be stored in a local .env file (never commit that file).
 
 import argparse
 import base64
-import csv
+import math
 import json
 import os
 import sys
@@ -33,6 +33,9 @@ from typing import Literal
 import anthropic
 import pdfplumber
 from dotenv import load_dotenv
+from openpyxl import Workbook
+from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.utils import get_column_letter
 from pydantic import BaseModel, Field
 
 # Model used for the analysis. Override it without editing code by setting
@@ -133,10 +136,14 @@ outside knowledge. If something is not stated, leave the list empty or write \
 - Use the GHS / WHMIS 2015 wording that the SDS uses for classes, categories, \
 and hazard statements.
 - One exception to the first rule: if the SDS prints a hazard statement without \
-its H-code, fill in the standard GHS H-code whose official text matches that \
-statement (for example 'Causes severe skin burns and eye damage' is H314) and set \
-code_inferred to true. Only do this when the match is exact; otherwise write \
-'Not stated' as the code. Set code_inferred to false for codes printed in the SDS.
+its H-code, fill in the standard GHS H-code whose official statement means the \
+same thing and set code_inferred to true. Small wording differences still count \
+as a match: 'and' vs 'or', US vs UK spelling, singular vs plural. For example \
+'May cause drowsiness and dizziness' is H336 and 'Highly flammable liquid and \
+vapor' is H225. Some statements have no GHS H-code at all, such as WHMIS \
+'Health hazards not otherwise classified' (e.g. 'Repeated exposure may cause \
+skin dryness or cracking'); for those write 'No H-code' as the code and set \
+code_inferred to false. Set code_inferred to false for codes printed in the SDS.
 - Keep PPE and first aid items short and specific (one action per item).
 - top_concerns should be plain-language warnings a new worker would understand.
 - Always write the report in English, even if the SDS is in French or another \
@@ -250,6 +257,27 @@ def process_pdf(
 # ---------------------------------------------------------------------------
 
 
+def hazard_code_label(h: HazardStatement) -> str:
+    """'H314', 'H314 (inferred)', or '(no H-code)' for statements without one."""
+    if not h.code.strip().upper().startswith(("H", "EUH")):
+        return "(no H-code)"
+    return f"{h.code} (inferred)" if h.code_inferred else h.code
+
+
+def limits_or_reason(limits: list[ExposureLimit], province: str) -> list[str]:
+    """Exposure limits to show, or a short note explaining why there are none,
+    so an empty result never looks like lost data."""
+    shown = filter_limits(limits, province)
+    if shown:
+        return [f"{e.agency} {e.limit_type}: {e.value}" for e in shown]
+    if not limits:
+        return ["None listed in this SDS"]
+    return [
+        f"None listed for {province} or ACGIH "
+        f"({len(limits)} other limit(s) in the full report; try --province all)"
+    ]
+
+
 def format_section(title: str, items: list[str]) -> list[str]:
     lines = ["", title, "-" * len(title)]
     if not items:
@@ -285,10 +313,7 @@ def format_report(report: SDSReport, province: str) -> str:
     lines += format_section("PICTOGRAMS", report.pictograms)
     lines += format_section(
         "HAZARD STATEMENTS",
-        [
-            f"{h.code}{' (inferred)' if h.code_inferred else ''}: {h.text}"
-            for h in report.hazard_statements
-        ],
+        [f"{hazard_code_label(h)}: {h.text}" for h in report.hazard_statements],
     )
     if any(h.code_inferred for h in report.hazard_statements):
         lines.append("  (inferred = this SDS left the code out; matched from the standard GHS list)")
@@ -296,10 +321,7 @@ def format_report(report: SDSReport, province: str) -> str:
     title = "EXPOSURE LIMITS"
     if province != "ALL":
         title += f" ({province} + ACGIH; use --province all to see every limit)"
-    lines += format_section(
-        title,
-        [f"{e.agency} {e.limit_type}: {e.value}" for e in filter_limits(report.exposure_limits, province)],
-    )
+    lines += format_section(title, limits_or_reason(report.exposure_limits, province))
     lines += format_section("FIRST AID", report.first_aid)
     lines += format_section("MISSING OR UNCLEAR IN THIS SDS", report.missing_or_unclear)
     lines.append("")
@@ -307,7 +329,7 @@ def format_report(report: SDSReport, province: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 5. Batch mode: a whole folder of SDSs -> per-file reports + summary.csv
+# 5. Batch mode: a whole folder of SDSs -> per-file reports + summary.xlsx
 # ---------------------------------------------------------------------------
 
 RISK_ORDER = {"high": 0, "medium": 1, "low": 2}
@@ -344,58 +366,117 @@ def load_cached_report(json_path: Path, pdf_path: Path) -> SDSReport | None:
         return None  # Old or damaged file: just analyze the PDF again.
 
 
-def write_summary_csv(path: Path, results: list[dict], province: str) -> None:
-    """Write one row per SDS, ranked from highest to lowest risk.
+# Summary spreadsheet layout: (column title, width in characters).
+SUMMARY_COLUMNS = [
+    ("Rank", 6), ("File", 26), ("Product", 26), ("CAS numbers", 14),
+    ("Signal word", 9), ("Risk level", 9), ("Category 1 hazards", 10),
+    ("Hazard codes", 16), ("Pictograms", 20), ("Required PPE", 60),
+    ("Exposure limits", 40), ("Top concerns", 60), ("Status", 22),
+]
+RISK_FILLS = {
+    "high": PatternFill("solid", fgColor="F8CBAD"),
+    "medium": PatternFill("solid", fgColor="FFE699"),
+    "low": PatternFill("solid", fgColor="C6E0B4"),
+}
 
-    utf-8-sig encoding lets Excel show special characters (like mg/m³) correctly.
-    """
+
+def summary_row(rank, file: str, rep: SDSReport | None, status: str, province: str) -> list:
+    """One spreadsheet row. List fields put one item per line inside the cell."""
+    if rep is None:
+        return ["", file] + [""] * (len(SUMMARY_COLUMNS) - 3) + [status]
+    return [
+        rank,
+        file,
+        rep.product_name,
+        "\n".join(rep.cas_numbers),
+        rep.signal_word,
+        rep.risk_level,
+        count_category_1(rep),
+        "\n".join(hazard_code_label(h) for h in rep.hazard_statements),
+        "\n".join(rep.pictograms),
+        "\n".join(f"• {item}" for item in rep.required_ppe),
+        "\n".join(limits_or_reason(rep.exposure_limits, province)),
+        "\n".join(f"• {item}" for item in rep.top_concerns),
+        status,
+    ]
+
+
+def lines_needed(text: str, width: int) -> int:
+    """Estimate how many lines a wrapped cell needs, to set the row height
+    (Excel doesn't resize rows by itself for files made by Python)."""
+    return sum(max(1, math.ceil(len(line) / (width * 1.1))) for line in str(text).split("\n"))
+
+
+def write_summary_xlsx(path: Path, results: list[dict], province: str) -> None:
+    """Write summary.xlsx: one row per SDS, ranked from highest to lowest risk,
+    with wrapped text, set column widths, and the risk level colour-coded."""
     ok = sorted((r for r in results if r["report"]), key=lambda r: risk_sort_key(r["report"]))
     failed = [r for r in results if not r["report"]]
 
-    columns = [
-        "Rank", "File", "Product", "CAS numbers", "Signal word", "Risk level",
-        "Category 1 hazards", "Hazard codes", "Pictograms", "Required PPE",
-        f"Exposure limits ({province}{' + ACGIH' if province != 'ALL' else ''})",
-        "Top concern", "Status",
-    ]
-    with path.open("w", newline="", encoding="utf-8-sig") as f:
-        writer = csv.writer(f)
-        writer.writerow(columns)
-        for rank, r in enumerate(ok, start=1):
-            rep: SDSReport = r["report"]
-            writer.writerow([
-                rank,
-                r["file"],
-                rep.product_name,
-                "; ".join(rep.cas_numbers),
-                rep.signal_word,
-                rep.risk_level,
-                count_category_1(rep),
-                "; ".join(
-                    f"{h.code}{'*' if h.code_inferred else ''}" for h in rep.hazard_statements
-                ),
-                "; ".join(rep.pictograms),
-                "; ".join(rep.required_ppe),
-                "; ".join(
-                    f"{e.agency} {e.limit_type} {e.value}"
-                    for e in filter_limits(rep.exposure_limits, province)
-                ),
-                rep.top_concerns[0] if rep.top_concerns else "",
-                r["status"],
-            ])
-        for r in failed:
-            writer.writerow(["", r["file"], "", "", "", "", "", "", "", "", "", "", r["status"]])
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Summary"
+
+    headers = [name for name, _ in SUMMARY_COLUMNS]
+    limits_title = f"Exposure limits ({province}{' + ACGIH' if province != 'ALL' else ''})"
+    headers[headers.index("Exposure limits")] = limits_title
+    ws.append(headers)
+    for cell in ws[1]:
+        cell.font = Font(bold=True, color="FFFFFF")
+        cell.fill = PatternFill("solid", fgColor="305496")
+        cell.alignment = Alignment(wrap_text=True, vertical="center")
+
+    rows = [summary_row(rank, r["file"], r["report"], r["status"], province)
+            for rank, r in enumerate(ok, start=1)]
+    rows += [summary_row("", r["file"], None, r["status"], province) for r in failed]
+
+    for row in rows:
+        ws.append(row)
+        row_number = ws.max_row
+        height_lines = 1
+        for col, (value, (_, width)) in enumerate(zip(row, SUMMARY_COLUMNS), start=1):
+            cell = ws.cell(row=row_number, column=col)
+            cell.alignment = Alignment(wrap_text=True, vertical="top")
+            height_lines = max(height_lines, lines_needed(value, width))
+        ws.row_dimensions[row_number].height = 15 * height_lines
+        risk = str(row[5]).strip().lower()
+        if risk in RISK_FILLS:
+            ws.cell(row=row_number, column=6).fill = RISK_FILLS[risk]
+
+    for col, (_, width) in enumerate(SUMMARY_COLUMNS, start=1):
+        ws.column_dimensions[get_column_letter(col)].width = width
+    ws.row_dimensions[1].height = 32
+    ws.freeze_panes = "D2"  # Keep the header row and Rank/File/Product visible.
+    ws.auto_filter.ref = ws.dimensions
+    # Printing: landscape, everything squeezed to one page wide.
+    ws.page_setup.orientation = "landscape"
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+
+    note_row = ws.max_row + 2
+    ws.cell(row=note_row, column=2, value=(
+        "(inferred) = the SDS printed the statement without its code; matched "
+        "from the standard GHS list. Full details for each chemical are in its "
+        ".txt report in this folder."
+    ))
+    wb.save(path)
 
 
-def run_batch(folder: Path, out_dir: Path, province: str, model: str, force: bool) -> int:
+def run_batch(
+    folder: Path, out_dir: Path, province: str, model: str, force: bool, summary_only: bool
+) -> int:
     pdfs = sorted(p for p in folder.iterdir() if p.suffix.lower() == ".pdf")
     if not pdfs:
         print(f"No PDF files found in {folder}", file=sys.stderr)
         return 1
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    client = make_client()
-    print(f"Found {len(pdfs)} PDF(s) in {folder}. Using {model}.")
+    client = None if summary_only else make_client()
+    if summary_only:
+        print("Rebuilding the summary from saved reports only (no API calls).")
+    else:
+        print(f"Found {len(pdfs)} PDF(s) in {folder}. Using {model}.")
     print(f"Reports will be saved in {out_dir}{os.sep}\n")
 
     results = []
@@ -408,6 +489,11 @@ def run_batch(folder: Path, out_dir: Path, province: str, model: str, force: boo
         if cached:
             print(f"{prefix}: already done, reusing saved report (no API cost)")
             results.append({"file": pdf.name, "report": cached, "status": "OK (saved report)"})
+            continue
+
+        if summary_only:
+            print(f"{prefix}: no saved report, skipped")
+            results.append({"file": pdf.name, "report": None, "status": "SKIPPED: no saved report"})
             continue
 
         print(f"{prefix}: analyzing ...", end=" ", flush=True)
@@ -434,9 +520,9 @@ def run_batch(folder: Path, out_dir: Path, province: str, model: str, force: boo
         )
         results.append({"file": pdf.name, "report": report, "status": "OK"})
 
-    summary_path = out_dir / "summary.csv"
+    summary_path = out_dir / "summary.xlsx"
     try:
-        write_summary_csv(summary_path, results, province)
+        write_summary_xlsx(summary_path, results, province)
     except PermissionError:
         print(f"\nError: can't write {summary_path}. Close it in Excel and run again.", file=sys.stderr)
         return 1
@@ -507,11 +593,15 @@ def main() -> int:
     )
     parser.add_argument(
         "--out", type=Path, default=Path("reports"), metavar="FOLDER",
-        help="Batch mode: where to save reports and summary.csv (default: reports)",
+        help="Batch mode: where to save reports and summary.xlsx (default: reports)",
     )
     parser.add_argument(
         "--force", action="store_true",
         help="Batch mode: re-analyze files that already have a saved report",
+    )
+    parser.add_argument(
+        "--summary-only", action="store_true",
+        help="Batch mode: rebuild summary.xlsx from saved reports, with no API calls",
     )
     parser.add_argument(
         "--province",
@@ -525,7 +615,7 @@ def main() -> int:
 
     load_dotenv()  # Loads ANTHROPIC_API_KEY (and optional SDS_MODEL) from .env
 
-    if not os.getenv("ANTHROPIC_API_KEY"):
+    if not os.getenv("ANTHROPIC_API_KEY") and not args.summary_only:
         print(
             "Error: ANTHROPIC_API_KEY is not set. Add it to a .env file "
             "(see README, step 5).",
@@ -535,7 +625,7 @@ def main() -> int:
 
     model = os.getenv("SDS_MODEL", DEFAULT_MODEL)
     if args.path.is_dir():
-        return run_batch(args.path, args.out, args.province, model, args.force)
+        return run_batch(args.path, args.out, args.province, model, args.force, args.summary_only)
     if args.path.is_file():
         return run_single(args.path, args.json, args.province, model)
 
