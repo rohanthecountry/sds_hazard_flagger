@@ -143,8 +143,10 @@ python sds_flagger.py samples\batch_test
 
 It shows progress as it goes, then saves everything to a `reports` folder:
 
-- `summary.csv`: one row per chemical, **ranked from highest to lowest
-  risk**. Open it in Excel. Hazard codes marked `*` were inferred.
+- `summary.xlsx`: one row per chemical, **ranked from highest to lowest
+  risk**, with the risk level colour-coded. Long cells (PPE, exposure limits,
+  top concerns) list one item per line and wrap, so nothing is cut off. The
+  header row and the Rank/File/Product columns stay visible as you scroll.
 - `<file name>.txt` and `<file name>.json`: the full report for each SDS.
 
 Batch mode is built to keep going when something goes wrong:
@@ -157,6 +159,10 @@ Batch mode is built to keep going when something goes wrong:
   skipped (no API cost), so after a failure you can just run the same command
   again. Add `--force` to re-analyze everything, or `--out other_folder` to
   save somewhere else.
+- **Rebuild the spreadsheet for free.** `--summary-only` remakes
+  `summary.xlsx` from the saved reports without calling the API at all.
+  To re-analyze one file, delete its `.json` in `reports` and run the batch
+  again.
 
 `samples\batch_test` comes with three bad files (`broken.pdf`, `empty.pdf`,
 `not_an_sds.pdf`) for testing that the tool handles them. Add real SDSs
@@ -197,7 +203,10 @@ with a code number. H2xx codes are physical hazards like fire or explosion,
 H3xx are health hazards, and H4xx are environmental hazards. For example,
 H225 is "Highly flammable liquid and vapour" and H314 is "Causes severe skin
 burns and eye damage". Some SDSs print only the sentence. When that happens,
-the tool fills in the matching standard code and marks it **(inferred)**.
+the tool fills in the matching standard code and marks it **(inferred)**. A few
+statements have no GHS code at all, like WHMIS "health hazards not otherwise
+classified" (for example "Repeated exposure may cause skin dryness or
+cracking" on acetone); those show as **(no H-code)**.
 
 **Required PPE.** Personal protective equipment, the gear you wear: goggles,
 gloves, lab coat, respirator. Glove material matters, because a nitrile glove
