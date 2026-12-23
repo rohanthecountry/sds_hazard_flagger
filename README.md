@@ -1,17 +1,57 @@
 # SDS Hazard Flagger
 
-An AI-powered tool that reads a **Safety Data Sheet (SDS)** PDF and flags the
-information a worker needs before handling a chemical:
+**Turns a folder of Safety Data Sheets into a ranked hazard summary that a
+safety team can act on.**
 
-- GHS / WHMIS 2015 hazard classifications, signal word, and pictograms
-- Hazard statements (H-codes)
-- Required personal protective equipment (PPE)
-- Occupational exposure limits (ACGIH, OSHA, provincial OELs)
-- First aid highlights
-- The top concerns in plain language, plus anything missing or unclear in the SDS
+A Python tool that uses the Claude API to read chemical Safety Data Sheets
+(SDSs), pull out the WHMIS / GHS hazards, PPE, exposure limits and first aid,
+and rank every chemical from highest to lowest risk in one Excel sheet.
 
-Built with Python, [pdfplumber](https://github.com/jsvine/pdfplumber) for PDF
-text extraction, and the [Claude API](https://docs.claude.com) for analysis.
+<!-- SCREENSHOT: add an image of reports/summary.xlsx here, e.g.
+![Ranked summary of 11 SDSs in Excel](docs/summary.png)
+-->
+
+## The problem
+
+Every chemical on a Canadian worksite comes with an SDS: a 10+ page document
+in a standard 16-section format. The information a worker needs first (how
+dangerous is it, what do I wear, what are the limits, what do I do if
+exposed) is spread across several sections, and the layout and wording vary
+from supplier to supplier. Reviewing a site's full chemical inventory means
+reading every one of these documents by hand.
+
+## What it does
+
+- **Batch mode:** point it at a folder of SDS PDFs and get `summary.xlsx`,
+  with one row per chemical ranked by risk, plus a full report for each SDS.
+- **WHMIS 2015 / GHS aware:** hazard classes and categories, signal word,
+  pictograms and H-codes. H-codes the SDS leaves out are filled in from the
+  standard GHS list and marked "(inferred)".
+- **Province-specific exposure limits:** shows Alberta's legal limits plus
+  ACGIH by default, or any other province with `--province`.
+- **Flags gaps in the SDS itself**, such as blank sections or two sections
+  that contradict each other.
+- **Handles real-world files:** scanned or image-only PDFs, French-language
+  SDSs, and damaged or non-SDS files, which are reported without stopping the
+  batch.
+- **Cost-aware:** reports are cached so re-runs only pay for new files, and
+  token usage is printed for each run.
+
+## Why I built this
+
+<!-- DRAFT: rewrite this in your own words. -->
+I'm a second-year chemical engineering student at the University of Calgary.
+In labs and on worksites, SDSs are the first line of chemical safety, but
+they're long and inconsistent, and the key details are easy to miss. I wanted
+to see how far AI could go at taking the slow, manual part of that review off
+a safety team's plate, inside the workflow they already use, while keeping a
+person in charge of the final call.
+
+## Tech
+
+Python, the [Claude API](https://docs.claude.com) with structured outputs
+(Pydantic schema), [pdfplumber](https://github.com/jsvine/pdfplumber) for
+PDF text, and openpyxl for the Excel summary.
 
 ## Example
 
@@ -45,7 +85,8 @@ REQUIRED PPE
 3. **Get structured data back.** The answer must match a fixed schema
    (defined with Pydantic in `sds_flagger.py`), so every report has the same
    fields and can be saved as JSON for spreadsheets or other tools.
-4. **Print a report** in the terminal, and optionally save it with `--json`.
+4. **Report.** A single file prints to the terminal. A folder produces a
+   report per SDS plus `summary.xlsx`, ranked by risk.
 
 ## Setup on Windows (step by step)
 
